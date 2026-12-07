@@ -48,7 +48,8 @@ pub use writer::{
 
 #[cfg(feature = "validation")]
 pub use binding::{
-    compute_box_hash, compute_data_hash, data_hash_ranges, verify_box_hash, verify_data_hash,
+    compute_box_hash, compute_data_hash, data_hash_ranges, verify_box_hash,
+    verify_box_hash_with_box_map_alg, verify_data_hash,
 };
 #[cfg(feature = "validation")]
 pub use validate::{validate, Validation};

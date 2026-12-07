@@ -44,9 +44,36 @@ impl C2paTable {
     ///
     /// Layout: a 20-byte header, followed by the URI bytes (if any), followed
     /// by the Manifest Store bytes (if any). All integers are big-endian.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the URI is longer than 65535 bytes or the record does not fit
+    /// 32-bit offsets, which the table format cannot represent. Use
+    /// [`C2paTable::try_encode`] to get an error instead.
+    #[deprecated(note = "use `try_encode`, which reports unrepresentable lengths as an error")]
     pub fn encode(&self) -> Vec<u8> {
+        self.try_encode()
+            .expect("C2PA table field exceeds its on-disk width")
+    }
+
+    /// Encode the table record, failing when a length does not fit its field.
+    ///
+    /// The URI length is a `uint16` and the offsets and store length are
+    /// `uint32` in the table record, so a longer URI or an oversized record is
+    /// rejected rather than silently truncated.
+    pub fn try_encode(&self) -> Result<Vec<u8>, Error> {
         let uri = self.active_manifest_uri.as_deref().unwrap_or("").as_bytes();
         let store = self.manifest_store.as_deref().unwrap_or(&[]);
+        let uri_len = u16::try_from(uri.len()).map_err(|_| {
+            Error::InvalidTable(format!(
+                "active manifest URI is {} bytes; the table stores at most {}",
+                uri.len(),
+                u16::MAX
+            ))
+        })?;
+        let too_large = || Error::InvalidTable("C2PA table exceeds 4 GiB".into());
+        let store_len = u32::try_from(store.len()).map_err(|_| too_large())?;
+        u32::try_from(HEADER_LEN + uri.len() + store.len()).map_err(|_| too_large())?;
 
         let uri_offset = if uri.is_empty() { 0 } else { HEADER_LEN as u32 };
         let store_offset = if store.is_empty() {
@@ -59,13 +86,13 @@ impl C2paTable {
         out.extend_from_slice(&self.major_version.to_be_bytes());
         out.extend_from_slice(&self.minor_version.to_be_bytes());
         out.extend_from_slice(&uri_offset.to_be_bytes());
-        out.extend_from_slice(&(uri.len() as u16).to_be_bytes());
+        out.extend_from_slice(&uri_len.to_be_bytes());
         out.extend_from_slice(&0u16.to_be_bytes()); // reserved
         out.extend_from_slice(&store_offset.to_be_bytes());
-        out.extend_from_slice(&(store.len() as u32).to_be_bytes());
+        out.extend_from_slice(&store_len.to_be_bytes());
         out.extend_from_slice(uri);
         out.extend_from_slice(store);
-        out
+        Ok(out)
     }
 
     /// Decode a `C2PA` table record from its raw bytes.
@@ -127,7 +154,7 @@ mod tests {
     #[test]
     fn encode_decode_embedded_only() {
         let table = C2paTable::new(None, Some(b"\x00\x01\x02\x03".to_vec()));
-        let decoded = C2paTable::decode(&table.encode()).unwrap();
+        let decoded = C2paTable::decode(&table.try_encode().unwrap()).unwrap();
         assert_eq!(decoded, table);
         assert_eq!(decoded.active_manifest_uri, None);
         assert_eq!(decoded.manifest_store.unwrap(), b"\x00\x01\x02\x03");
@@ -136,7 +163,7 @@ mod tests {
     #[test]
     fn encode_decode_remote_only() {
         let table = C2paTable::new(Some("https://example.com/m.c2pa".into()), None);
-        let decoded = C2paTable::decode(&table.encode()).unwrap();
+        let decoded = C2paTable::decode(&table.try_encode().unwrap()).unwrap();
         assert_eq!(decoded, table);
         assert_eq!(decoded.manifest_store, None);
     }
@@ -147,14 +174,14 @@ mod tests {
             Some("urn:c2pa:manifest".into()),
             Some(b"\xCA\xFE\xBA\xBE".to_vec()),
         );
-        let bytes = table.encode();
+        let bytes = table.try_encode().unwrap();
         let decoded = C2paTable::decode(&bytes).unwrap();
         assert_eq!(decoded, table);
     }
 
     #[test]
     fn null_offsets_when_absent() {
-        let bytes = C2paTable::new(None, None).encode();
+        let bytes = C2paTable::new(None, None).try_encode().unwrap();
         assert_eq!(read_u32(&bytes, 4), 0); // uri offset
         assert_eq!(read_u32(&bytes, 12), 0); // store offset
     }
@@ -169,12 +196,29 @@ mod tests {
 
     #[test]
     fn rejects_out_of_bounds_offset() {
-        let mut bytes = C2paTable::new(None, Some(b"data".to_vec())).encode();
+        let mut bytes = C2paTable::new(None, Some(b"data".to_vec()))
+            .try_encode()
+            .unwrap();
         // Corrupt the store length to exceed the table.
         bytes[16..20].copy_from_slice(&9999u32.to_be_bytes());
         assert!(matches!(
             C2paTable::decode(&bytes),
             Err(Error::InvalidTable(_))
         ));
+    }
+
+    #[test]
+    fn uri_length_boundary_is_an_error_not_a_truncation() {
+        let at_limit = C2paTable::new(Some("a".repeat(65535)), None);
+        let decoded = C2paTable::decode(&at_limit.try_encode().unwrap()).unwrap();
+        assert_eq!(decoded.active_manifest_uri.unwrap().len(), 65535);
+
+        for len in [65536, 70000] {
+            let over = C2paTable::new(Some("a".repeat(len)), Some(b"data".to_vec()));
+            assert!(
+                matches!(over.try_encode(), Err(Error::InvalidTable(_))),
+                "{len}"
+            );
+        }
     }
 }

@@ -54,7 +54,7 @@ pub fn embed_manifest(font: &[u8], source: ManifestSource) -> Result<Vec<u8>, Er
     }
     let mut parsed = SfntFont::parse(font)?;
     let table = C2paTable::new(source.active_manifest_uri, source.manifest_store);
-    parsed.set_table(C2PA_TAG, table.encode());
+    parsed.set_table(C2PA_TAG, table.try_encode()?);
     Ok(parsed.serialize())
 }
 
@@ -91,7 +91,7 @@ pub fn reserve_manifest(
     }
     let mut parsed = SfntFont::parse(font)?;
     let table = C2paTable::new(active_manifest_uri, Some(vec![0u8; reserve_size]));
-    parsed.set_table(C2PA_TAG, table.encode());
+    parsed.set_table(C2PA_TAG, table.try_encode()?);
     let serialized = parsed.serialize();
 
     let exclusions = data_hash_exclusions(&serialized)?;
@@ -137,7 +137,7 @@ pub fn fill_manifest(reserved_font: &[u8], signed_manifest: &[u8]) -> Result<Vec
     let mut store = signed_manifest.to_vec();
     store.resize(reserved, 0);
     let filled = C2paTable::new(table.active_manifest_uri, Some(store));
-    parsed.set_table(C2PA_TAG, filled.encode());
+    parsed.set_table(C2PA_TAG, filled.try_encode()?);
     Ok(parsed.serialize())
 }
 
