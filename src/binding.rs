@@ -204,11 +204,33 @@ mod hashing {
     }
 
     /// Verify a font `c2pa.hash.boxes` assertion with strict box accounting.
-    /// Every SFNT table must appear exactly once and in table-directory order;
-    /// an omitted, extra, or reordered table is reported as `unknownBox`.
+    ///
+    /// Every SFNT table must appear exactly once. Per C2PA 2.5, an omitted,
+    /// extra, or unknown table is reported as `assertion.boxesHash.unknownBox`
+    /// and tables that are all present but listed out of table-directory order
+    /// as `assertion.boxesHash.mismatch`.
+    ///
+    /// The hash algorithm of each box comes from its own `alg`, else from
+    /// `claim_alg`. `c2pa::assertions::BoxHash` does not retain the
+    /// enclosing `box-map` `alg`; use [`verify_box_hash_with_box_map_alg`] when
+    /// the caller has it.
     pub fn verify_box_hash(
         font: &[u8],
         assertion: &BoxHash,
+        claim_alg: Option<&str>,
+    ) -> Result<bool, Error> {
+        verify_box_hash_with_box_map_alg(font, assertion, None, claim_alg)
+    }
+
+    /// As [`verify_box_hash`], with the `alg` of the enclosing `box-map`.
+    ///
+    /// Algorithm resolution follows C2PA 2.5: the `box-hash-map` `alg`, else
+    /// `box_map_alg`, else `claim_alg`. When none is present the failure code
+    /// is `algorithm.unsupported`.
+    pub fn verify_box_hash_with_box_map_alg(
+        font: &[u8],
+        assertion: &BoxHash,
+        box_map_alg: Option<&str>,
         claim_alg: Option<&str>,
     ) -> Result<bool, Error> {
         let locs = locate_tables(font)?;
@@ -222,7 +244,16 @@ mod hashing {
             .flat_map(|box_map| box_map.names.iter().cloned())
             .collect::<Vec<_>>();
         if asserted_names != expected_names {
-            return Err(Error::Validation("assertion.boxesHash.unknownBox".into()));
+            let mut asserted_sorted = asserted_names;
+            let mut expected_sorted = expected_names;
+            asserted_sorted.sort();
+            expected_sorted.sort();
+            let code = if asserted_sorted == expected_sorted {
+                "assertion.boxesHash.mismatch"
+            } else {
+                "assertion.boxesHash.unknownBox"
+            };
+            return Err(Error::Validation(code.into()));
         }
 
         let mut index = 0;
@@ -238,10 +269,12 @@ mod hashing {
                     return Err(Error::Validation("malformed C2PA font box".into()));
                 }
             } else if box_map.excluded != Some(true) {
-                let alg =
-                    box_map.alg.as_deref().or(claim_alg).ok_or_else(|| {
-                        Error::Validation("font box hash has no algorithm".into())
-                    })?;
+                let alg = box_map
+                    .alg
+                    .as_deref()
+                    .or(box_map_alg)
+                    .or(claim_alg)
+                    .ok_or_else(|| Error::Validation("algorithm.unsupported".into()))?;
                 let computed = digest(alg, &bytes_for_group(font, group)?)?;
                 if box_map.hash.as_ref() != computed {
                     return Ok(false);
@@ -255,7 +288,8 @@ mod hashing {
 
 #[cfg(feature = "validation")]
 pub use hashing::{
-    compute_box_hash, compute_data_hash, data_hash_ranges, verify_box_hash, verify_data_hash,
+    compute_box_hash, compute_data_hash, data_hash_ranges, verify_box_hash,
+    verify_box_hash_with_box_map_alg, verify_data_hash,
 };
 
 #[cfg(test)]
@@ -339,5 +373,84 @@ mod tests {
         let mut tampered = reserved.font.clone();
         tampered[table.data_offset] ^= 1;
         assert!(!verify_box_hash(&tampered, &assertion, None).unwrap());
+    }
+
+    #[cfg(feature = "validation")]
+    #[test]
+    fn reordered_boxes_are_a_mismatch_but_extra_or_missing_are_unknown() {
+        let reserved = reserve_manifest(&sample_font(), 64, None).unwrap();
+        let good = compute_box_hash(&reserved.font, "sha256").unwrap();
+        assert!(good.boxes.len() >= 2);
+
+        let mut reordered = compute_box_hash(&reserved.font, "sha256").unwrap();
+        reordered.boxes.swap(0, 1);
+        assert!(matches!(
+            verify_box_hash(&reserved.font, &reordered, None),
+            Err(Error::Validation(m)) if m == "assertion.boxesHash.mismatch"
+        ));
+
+        let mut missing = compute_box_hash(&reserved.font, "sha256").unwrap();
+        missing.boxes.pop();
+        assert!(matches!(
+            verify_box_hash(&reserved.font, &missing, None),
+            Err(Error::Validation(m)) if m == "assertion.boxesHash.unknownBox"
+        ));
+
+        let mut extra = compute_box_hash(&reserved.font, "sha256").unwrap();
+        let dup = c2pa::assertions::BoxMap {
+            names: extra.boxes[0].names.clone(),
+            alg: extra.boxes[0].alg.clone(),
+            hash: extra.boxes[0].hash.clone(),
+            excluded: extra.boxes[0].excluded,
+            pad: Vec::new().into(),
+            range_start: 0,
+            range_len: 0,
+        };
+        extra.boxes.push(dup);
+        assert!(matches!(
+            verify_box_hash(&reserved.font, &extra, None),
+            Err(Error::Validation(m)) if m == "assertion.boxesHash.unknownBox"
+        ));
+    }
+
+    #[cfg(feature = "validation")]
+    #[test]
+    fn box_algorithm_falls_back_box_then_box_map_then_claim() {
+        let reserved = reserve_manifest(&sample_font(), 64, None).unwrap();
+        let mut assertion = compute_box_hash(&reserved.font, "sha256").unwrap();
+        for b in &mut assertion.boxes {
+            b.alg = None;
+        }
+        let unsupported = |r: Result<bool, Error>| matches!(r, Err(Error::Validation(m)) if m == "algorithm.unsupported");
+        assert!(unsupported(verify_box_hash(
+            &reserved.font,
+            &assertion,
+            None
+        )));
+        assert!(verify_box_hash(&reserved.font, &assertion, Some("sha256")).unwrap());
+        assert!(
+            verify_box_hash_with_box_map_alg(&reserved.font, &assertion, Some("sha256"), None)
+                .unwrap()
+        );
+        // The box-map alg outranks the claim alg: a wrong claim alg is ignored.
+        assert!(verify_box_hash_with_box_map_alg(
+            &reserved.font,
+            &assertion,
+            Some("sha256"),
+            Some("sha384")
+        )
+        .unwrap());
+        // A box's own alg outranks both.
+        let mut own = compute_box_hash(&reserved.font, "sha256").unwrap();
+        for b in &mut own.boxes {
+            b.alg = Some("sha256".into());
+        }
+        assert!(verify_box_hash_with_box_map_alg(
+            &reserved.font,
+            &own,
+            Some("sha384"),
+            Some("sha384")
+        )
+        .unwrap());
     }
 }
